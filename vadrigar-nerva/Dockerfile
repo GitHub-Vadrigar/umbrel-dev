@@ -1,5 +1,5 @@
 # Base image
-FROM node:26.12-alpine
+FROM node:26.15.0-alpine
 
 RUN apk add --no-cache nginx gnupg unzip wget coreutils
 
