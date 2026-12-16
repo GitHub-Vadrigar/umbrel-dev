@@ -1,18 +1,53 @@
 const express = require('express');
 const fs = require('fs');
 const http = require('http');
-const cors = require('cors');
 const { exec } = require('child_process');
 
 const app = express();
-app.use(cors());
 app.use(express.json());
 
 const CONFIG_PATH = '/data/nerva/settings.conf';
 const DOCKER_SOCKET = '/var/run/docker.sock';
-const TARGET_CONTAINER = 'nerva_daemon';
+const TARGET_CONTAINER = 'vadrigar-nerva_nervad_1';
 
-let isRestarting = false;
+// Whitelist of settings the UI may write. Anything else is rejected, and
+// values are checked before they are placed into a file that shell scripts
+// `source` (settings.conf) — blocks quote break-out / command injection.
+const ALLOWED_KEYS = [
+    'USE_QUICKSYNC', 'PRIORITY_NODE', 'EXCLUSIVE_NODE',
+    'LOG_LEVEL', 'DISABLE_UPNP', 'NO_ANALYTICS', 'HIDE_PORT'
+];
+const DANGEROUS_VALUE_RE = /["'$`\\]|\r|\n/;
+const MAX_VALUE_LENGTH = 512;
+
+function validateSettings(body) {
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        return 'Request body must be a JSON object.';
+    }
+    for (const [key, value] of Object.entries(body)) {
+        if (!ALLOWED_KEYS.includes(key)) {
+            return `Unknown setting: ${key}`;
+        }
+        if (typeof value !== 'string') {
+            return `Setting ${key} must be a string.`;
+        }
+        if (value.length > MAX_VALUE_LENGTH) {
+            return `Setting ${key} value is too long (max ${MAX_VALUE_LENGTH} chars).`;
+        }
+        if (DANGEROUS_VALUE_RE.test(value)) {
+            return `Setting ${key} value contains invalid characters.`;
+        }
+    }
+    return null;
+}
+
+// Write config atomically: temp file in the same directory + rename, so a
+// crash mid-write can never leave a half-written settings.conf behind.
+function writeConfigAtomic(path, content) {
+    const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, content, 'utf8');
+    fs.renameSync(tmp, path);
+}
 
 function restartContainer(containerName) {
     return new Promise((resolve, reject) => {
@@ -36,20 +71,6 @@ function restartContainer(containerName) {
     });
 }
 
-app.get('/api/status', (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    
-    const lockFile = '/data/nerva/.download_complete';
-    // De download is nog bezig als de lockfile mist
-    const downloadBusy = !fs.existsSync(lockFile);
-    
-    if (isRestarting || downloadBusy) {
-        return res.json({ status: 'busy' });
-    }
-    
-    res.json({ status: 'ready' });
-});
-
 // --- WIZARD ROUTES ---
 app.get('/api/setup-status', (req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -68,13 +89,18 @@ app.post('/api/save-setup', (req, res) => {
     };
 
     let content = '';
-    
+
     for (const [key, value] of Object.entries(defaults)) {
         content += `${key}="${value}"\n`;
     }
 
-    fs.writeFileSync(CONFIG_PATH, content);
-    
+    try {
+        writeConfigAtomic(CONFIG_PATH, content);
+    } catch (error) {
+        console.error("API Error during setup save:", error);
+        return res.sendStatus(500);
+    }
+
     res.json({ success: true });
 });
 
@@ -117,61 +143,45 @@ app.get('/api/settings', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-    const body = req.body || {};
+    const body = req.body;
+
+    const validationError = validateSettings(body);
+    if (validationError) {
+        return res.status(400).json({ error: validationError });
+    }
+
     let content = '';
 
-    const allowedSettings = {
-        USE_QUICKSYNC: (val) => val === 'true' || val === 'false',
-        PRIORITY_NODE: (val) => /^[a-zA-Z0-9\.\-:]*$/.test(val), 
-        EXCLUSIVE_NODE: (val) => /^[a-zA-Z0-9\.\-:]*$/.test(val),
-        LOG_LEVEL: (val) => /^[0-4]$/.test(val),
-        DISABLE_UPNP: (val) => val === 'true' || val === 'false',
-        NO_ANALYTICS: (val) => val === 'true' || val === 'false',
-        HIDE_PORT: (val) => val === 'true' || val === 'false'
-    };
-
-    for (const [key, validator] of Object.entries(allowedSettings)) {
-        if (body.hasOwnProperty(key)) {
-            const rawValue = String(body[key]).trim(); 
-            
-            if (validator(rawValue)) {
-                content += `${key}="${rawValue}"\n`;
-            } else {
-                console.warn(`[Security] Invalid value detected for ${key}:`, rawValue);
-                return res.status(400).json({ error: `Invalid configuration value for ${key}` });
-            }
-        }
+    for (const [key, value] of Object.entries(body)) {
+        content += `${key}="${value}"\n`;
     }
 
-    if (content === '') {
-        return res.status(400).json({ error: "No valid settings provided." });
-    }
-
-	try {
-        fs.writeFileSync(CONFIG_PATH, content, 'utf8');
+    try {
+        writeConfigAtomic(CONFIG_PATH, content);
 
         const lockFile = '/data/nerva/.download_complete';
         if (fs.existsSync(lockFile)) {
             fs.unlinkSync(lockFile);
         }
 
-        isRestarting = true; 
-
         res.sendStatus(200);
+
         console.log("Triggering background sync process...");
         
         exec('sh /app/download.sh', (error, stdout, stderr) => {
-            if (error) console.error(`Download script error: ${error.message}`);
-            if (stderr) console.error(`Download script stderr: ${stderr}`);
+            if (error) {
+                console.error(`Download script error: ${error.message}`);
+            }
+            if (stderr) {
+                console.error(`Download script stderr: ${stderr}`);
+            }
             
             console.log("Download process finished. Restarting Nervad daemon...");
             
             restartContainer(TARGET_CONTAINER).then(() => {
                 console.log(`${TARGET_CONTAINER} restarted successfully.`);
-                isRestarting = false; 
             }).catch(err => {
                 console.error(`Failed to restart ${TARGET_CONTAINER}:`, err.message);
-                isRestarting = false; 
             });
         });
 

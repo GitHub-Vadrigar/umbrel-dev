@@ -1,5 +1,5 @@
 # Base image
-FROM node:26.4-alpine
+FROM node:26.15-alpine
 
 RUN apk add --no-cache nginx gnupg unzip wget coreutils
 
@@ -14,7 +14,7 @@ COPY app/ ./
 WORKDIR /app
 COPY api/server.js /app/server.js
 RUN npm init -y \
-  && npm install --omit=dev express cors digest-fetch node-fetch@2 \
+  && npm install --omit=dev express cors digest-fetch \
   && npm cache clean --force
 
 # Downloader + supervisor script
